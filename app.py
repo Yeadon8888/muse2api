@@ -175,8 +175,10 @@ class AccountPoolManager:
     def acquire(self, account_id: str | None = None, preferred_id: str | None = None,
                 rotate: bool = True, force_rotate: bool = False,
                 timeout: float | None = 60.0, record_use: bool = True,
-                task_kind: str | None = None) -> dict:
+                task_kind: str | None = None,
+                exclude_ids: set[str] | list[str] | None = None) -> dict | None:
         deadline = None if timeout is None else time.monotonic() + timeout
+        extra_excluded = set(exclude_ids or ())
         with self.cond:
             while True:
                 remaining = None if deadline is None else deadline - time.monotonic()
@@ -201,12 +203,13 @@ class AccountPoolManager:
                         self.busy_accounts.add(account_id)
                         return acc
                 else:
-                    pref = preferred_id if preferred_id not in self.busy_accounts else None
+                    blocked = self.busy_accounts | extra_excluded
+                    pref = preferred_id if preferred_id not in blocked else None
                     pick_kwargs = dict(
                         preferred_id=pref,
                         rotate=rotate,
                         force_rotate=force_rotate,
-                        exclude_ids=self.busy_accounts,
+                        exclude_ids=blocked,
                         record_use=record_use,
                     )
                     if task_kind:
@@ -231,6 +234,25 @@ class AccountPoolManager:
                 if all_quota:
                     raise MuseQuotaLimitError(
                         _quota_circuit_message(quota_remaining, task_kind), kind=task_kind)
+
+                if extra_excluded:
+                    # 重试换号时：若除已失败账号外，还有其他未冷却的健康账号（只是暂时正忙），
+                    # 继续阻塞等它空出来接手；若池里根本没有其他可用备用号，立即返回 None 避免干等超时。
+                    ws_fn = getattr(self.store, "workspace_cooldown_remaining", None)
+                    q_fn = getattr(self.store, "quota_cooldown_remaining", None)
+                    f_fn = getattr(self.store, "failure_cooldown_remaining", None)
+                    ws_enabled = getattr(getattr(self.store, "cfg", None),
+                                         "workspace_circuit_breaker_enabled", True)
+                    other_ready = [
+                        a for a in live
+                        if a["id"] not in extra_excluded
+                        and a.get("ok") is not False
+                        and (not ws_enabled or not ws_fn or ws_fn(a) == 0)
+                        and (not task_kind or not q_fn or q_fn(a, task_kind) == 0)
+                        and (not f_fn or f_fn(a) == 0)
+                    ]
+                    if not other_ready:
+                        return None
 
                 self.cond.wait(timeout=0.5 if remaining is None else min(remaining, 0.5))
 
@@ -1336,7 +1358,8 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
             if task.get("kind") != "video" or task.get("status") != "completed" or not task.get("account"):
                 continue
             candidate = store.get_account(task["account"])
-            if candidate and candidate.get("enabled", True) and candidate.get("ok") is not False:
+            if (candidate and candidate.get("enabled", True) and candidate.get("ok") is not False
+                    and store.failure_cooldown_remaining(candidate) == 0):
                 preferred_id = candidate["id"]
                 break
     cur_acc = lease(account_id=account_id, preferred_id=preferred_id,
@@ -1344,6 +1367,7 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
     if deadline is None:
         deadline = time.monotonic() + max(1, timeout)
     last_exc = None
+    tried_ids: set[str] = set()
     try:
         if on_acquired:
             _generation_callback(on_acquired)
@@ -1359,10 +1383,13 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
                 attempt_limit += 1
             if attempt >= attempt_limit:
                 break
+            terminal_refusal = (
+                isinstance(last_exc, MuseModelRefusalError)
+                and not getattr(last_exc, "retryable", False)
+                and not isinstance(last_exc, MuseQuotaLimitError)
+            )
             # 保留原始错误（包括超时边界处的拒绝或上游超时），不被外层通用超时覆盖。
-            if ((isinstance(last_exc, MuseModelRefusalError)
-                    and not isinstance(last_exc, MuseQuotaLimitError))
-                    or time.monotonic() >= deadline):
+            if terminal_refusal or time.monotonic() >= deadline:
                 if last_exc is not None:
                     break
                 raise MuseGenerationError("生成时限已到（不含排队时间），已停止等待")
@@ -1374,14 +1401,20 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
             if attempt > 0:
                 old_id = cur_acc["id"] if cur_acc else None
                 if old_id:
+                    if not busy:
+                        tried_ids.add(old_id)
                     ACCOUNT_POOL.release(old_id)
                 cur_acc = None
                 try:
-                    alt = lease(rotate=True, force_rotate=True, task_kind=kind)
+                    lease_kwargs = dict(rotate=True, force_rotate=True, task_kind=kind)
+                    if not busy and tried_ids:
+                        # 排除已失败账号，让调度器真正等待其他健康号空闲接手，不再秒捞原号放弃。
+                        lease_kwargs["exclude_ids"] = tried_ids
+                    alt = lease(**lease_kwargs)
                 except (MuseAuthError, MuseGenerationError):
                     raise last_exc
                 cur_acc = alt
-                # 503 过载与单账号无关，单号池时允许同号重试。
+                # 503 过载与单账号无关，单号池时允许同号重试；账号侧故障无其他备用号时终止。
                 if not alt or (old_id and alt["id"] == old_id and not busy):
                     break
                 if old_id and cur_acc["id"] != old_id:
@@ -1409,6 +1442,8 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
                                           account_id=cur_acc["id"], on_progress=on_progress,
                                           reference_image=reference_image, **engine_kwargs)
                     store.mark(cur_acc["id"], True, "")
+                    if hasattr(store, "clear_failure_cooldown"):
+                        store.clear_failure_cooldown(cur_acc["id"])
                     _sync_cookies(cur_acc["id"])
                     return res, cur_acc["id"]
                 except MuseAuthError as exc:
@@ -1449,9 +1484,43 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
                     )
                     engine.close_current_page()
                     break
+                except MuseServiceBusyError as exc:
+                    # 上游媒体服务 503/过载与单账号无关，不累计单账号软冷却。
+                    last_exc = exc
+                    store.mark(cur_acc["id"], True, f"上游过载: {str(exc)[:160]}")
+                    try:
+                        engine.reset_thread()
+                    except Exception:
+                        pass
+                    break
+                except MuseModelRefusalError as exc:
+                    last_exc = exc
+                    if getattr(exc, "retryable", False):
+                        store.mark(cur_acc["id"], True, f"任务异常: {str(exc)[:200]}")
+                        if hasattr(store, "record_account_failure"):
+                            store.record_account_failure(
+                                cur_acc["id"],
+                                getattr(CFG, "failure_cooldown_threshold", 2),
+                                getattr(CFG, "failure_cooldown_seconds", 300),
+                                note=str(exc),
+                            )
+                    else:
+                        store.mark(cur_acc["id"], True, f"模型拒绝: {str(exc)[:160]}")
+                    try:
+                        engine.reset_thread()
+                    except Exception:
+                        pass
+                    break
                 except MuseGenerationError as exc:
                     last_exc = exc
                     store.mark(cur_acc["id"], True, f"任务异常: {str(exc)[:200]}")
+                    if hasattr(store, "record_account_failure"):
+                        store.record_account_failure(
+                            cur_acc["id"],
+                            getattr(CFG, "failure_cooldown_threshold", 2),
+                            getattr(CFG, "failure_cooldown_seconds", 300),
+                            note=str(exc),
+                        )
                     try:
                         engine.reset_thread()
                     except Exception:
@@ -1460,6 +1529,13 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
                 except Exception as exc:  # noqa: BLE001
                     engine.close_current_page()
                     last_exc = MuseGenerationError(f"生成失败: {exc}")
+                    if hasattr(store, "record_account_failure"):
+                        store.record_account_failure(
+                            cur_acc["id"],
+                            getattr(CFG, "failure_cooldown_threshold", 2),
+                            getattr(CFG, "failure_cooldown_seconds", 300),
+                            note=str(exc),
+                        )
                     break
             if on_error:
                 _generation_callback(on_error, str(last_exc))
@@ -2241,6 +2317,9 @@ def patch_account(aid: str, req: AccountPatch, _=Depends(auth)):
                 engine._last_http_renew.pop(aid, None)
             _PROXY_TEST_RECEIPTS.pop(aid, None)
         acc = store.update_account(aid, **changes)
+        if req.enabled is True and hasattr(store, "clear_failure_cooldown"):
+            store.clear_failure_cooldown(aid)
+        ACCOUNT_POOL.cond.notify_all()
         return store.public_account(acc)
 
 
@@ -2317,6 +2396,16 @@ def clear_account_quota_cooldown(aid: str, kind: str | None = None, _=Depends(au
         ACCOUNT_POOL.cond.notify_all()
     return {"cleared": True, "id": aid, "kind": kind or "all",
             "account": store.public_account(account)}
+
+
+@app.delete("/admin/accounts/{aid}/failure-cooldown")
+def clear_account_failure_cooldown(aid: str, _=Depends(auth)):
+    account = store.clear_failure_cooldown(aid)
+    if not account:
+        raise HTTPException(404, "账号不存在")
+    with ACCOUNT_POOL.cond:
+        ACCOUNT_POOL.cond.notify_all()
+    return {"cleared": True, "id": aid, "account": store.public_account(account)}
 
 
 @app.post("/admin/accounts/{aid}/test")

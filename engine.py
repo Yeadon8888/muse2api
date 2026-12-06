@@ -263,7 +263,15 @@ class MuseWorkspaceUnavailable(MuseGenerationError):
 
 
 class MuseModelRefusalError(MuseGenerationError):
-    """Muse completed the turn with text instead of the requested media."""
+    """Muse completed the turn with text instead of the requested media.
+
+    retryable=True 表示回复并非政策/地区/安全拒答，而是账号侧工作区记忆或未调用生成工具
+    导致的纯文本回复，允许换用其他账号重试并计入该账号连续异常冷却。
+    """
+
+    def __init__(self, message: str, retryable: bool = False):
+        super().__init__(message)
+        self.retryable = bool(retryable)
 
 
 class MuseServiceBusyError(MuseGenerationError):
@@ -1693,7 +1701,8 @@ class MuseEngine:
                             raise MuseServiceBusyError(
                                 f"Muse 媒体服务暂时不可用（上游过载/503），本次未生成媒体: {clean}")
                         raise MuseModelRefusalError(
-                            f"模型未生成媒体，仅返回文本: {clean}")
+                            f"模型未生成媒体，仅返回文本: {clean}",
+                            retryable=not self._is_terminal_refusal(cur_txt))
                 else:
                     txt_stable = 0
             else:
@@ -1764,6 +1773,27 @@ class MuseEngine:
         if not clean or cls._SERVICE_BUSY_EXCLUDE_RE.search(clean):
             return False
         return bool(cls._SERVICE_BUSY_RE.search(clean))
+
+    # 明确的内容政策/地区限制/安全/版权拒答（换号仍会拒绝，直接终止不换号）。
+    _TERMINAL_REFUSAL_RE = re.compile(
+        r"(?:国家|地区|country|region)[^。！？!?\n]{0,40}(?:不支持|不可用|无法|not available|unavailable|not supported)|"
+        r"违反[^。！？!?\n]{0,20}(?:政策|规定|准则|条款|安全)|"
+        r"违规|敏感内容|不当内容|版权|copyright|content policy|usage policy|safety guidelines|"
+        r"policy violation|violates?\s+(?:our\s+)?(?:content\s+|usage\s+)?polic|"
+        r"(?:我|无法|不能)(?:无法|不能)?(?:按|满足|处理|生成)[^。！？!?\n]{0,24}(?:此|该|这个|这类|违法|暴力|色情|敏感|请求|要求|内容)|"
+        r"(?:I\s+)?(?:cannot|can['’]t|unable to|won['’]t|refuse to)\s+(?:fulfill|comply|generate|create)\b[^.\n]{0,60}"
+        r"(?:policy|safety|harmful|inappropriate|nsfw|violent|illegal|copyright|request|content)",
+        re.I)
+
+    @classmethod
+    def _is_terminal_refusal(cls, text: str) -> bool:
+        """区分明确的政策/地区拒答与账号侧普通文本跑偏（如工作区历史记忆回复）。"""
+        clean = cls._clean_model_text(text, limit=2000)
+        if not clean:
+            return True
+        if cls._media_refusal_text(clean, "video") or cls._media_refusal_text(clean, "image"):
+            return True
+        return bool(cls._TERMINAL_REFUSAL_RE.search(clean))
 
     @classmethod
     def _media_refusal_text(cls, text: str, expect: str) -> str:
