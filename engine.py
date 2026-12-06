@@ -266,6 +266,10 @@ class MuseModelRefusalError(MuseGenerationError):
     """Muse completed the turn with text instead of the requested media."""
 
 
+class MuseServiceBusyError(MuseGenerationError):
+    """Muse 媒体后端临时过载（503 / 暂时不可用）；非提示词拒答或账号失效，可短暂等待后重试。"""
+
+
 class MuseQuotaLimitError(MuseModelRefusalError):
     """Muse 明确回复账号额度已到上限；与普通模型拒绝分开处理。"""
 
@@ -1685,6 +1689,9 @@ class MuseEngine:
                         quota_error = detect_quota_limit(clean, expect)
                         if quota_error:
                             raise quota_error
+                        if self._media_service_busy(cur_txt):
+                            raise MuseServiceBusyError(
+                                f"Muse 媒体服务暂时不可用（上游过载/503），本次未生成媒体: {clean}")
                         raise MuseModelRefusalError(
                             f"模型未生成媒体，仅返回文本: {clean}")
                 else:
@@ -1735,6 +1742,28 @@ class MuseEngine:
             r"\b(?:generated|created|rendered|completed|ready)\b|"
             r"\b(?:generated|created|rendered|completed)\b[^.\n]{0,32}"
             r"\b(?:video|clip|image|picture|animation)\b", text, re.I))
+
+    # Muse 媒体后端过载时会用自然语言回报（如 "视频服务过载（503）" / "暂时不可用"）。
+    _SERVICE_BUSY_RE = re.compile(
+        r"(?:\b50[234]\b|过载|超载|繁忙|拥挤|"
+        r"(?:服务|接口|后端|那边)[^。！？!?\n]{0,12}(?:暂时)?(?:不可用|无法使用|出错|返回(?:了)?(?:错误|不可用))|"
+        r"暂时不可用|暂不可用|"
+        r"\boverload(?:ed)?\b|\btemporarily unavailable\b|\bservice unavailable\b|"
+        r"\b(?:service|server|backend)\b[^.\n]{0,40}\b(?:unavailable|down|busy|error)\b)",
+        re.I)
+    # 地区/政策/额度问题不属于临时过载，即使附带“稍后再试”也不能当过载重试。
+    _SERVICE_BUSY_EXCLUDE_RE = re.compile(
+        r"国家|地区|country|region|违规|政策|policy|安全|safety|不允许|not allowed|"
+        r"额度|积分|credits?\b|quota|上限|limit reached",
+        re.I)
+
+    @classmethod
+    def _media_service_busy(cls, text: str) -> bool:
+        """仅在回复明确指向 Muse 媒体服务临时过载/不可用时返回 True。"""
+        clean = cls._clean_model_text(text, limit=2000)
+        if not clean or cls._SERVICE_BUSY_EXCLUDE_RE.search(clean):
+            return False
+        return bool(cls._SERVICE_BUSY_RE.search(clean))
 
     @classmethod
     def _media_refusal_text(cls, text: str, expect: str) -> str:

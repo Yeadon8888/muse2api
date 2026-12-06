@@ -55,7 +55,8 @@ from engine import (ESSENTIAL_COOKIES, MAX_REFERENCE_IMAGE_BYTES,
                     REFERENCE_MIME_EXT, MuseAuthError, MuseEngine, MuseGenerationError,
                     MuseModelRefusalError, MuseQuotaLimitError, RefImageSafetyError,
                     reference_kind)
-from engine import MuseProxyError, MuseSessionUnavailable, MuseWorkspaceUnavailable
+from engine import (MuseProxyError, MuseServiceBusyError,
+                    MuseSessionUnavailable, MuseWorkspaceUnavailable)
 from store import Store, account_expiry, min_expiry
 from generation_timing import QueuePolicy, QueueSettings, TaskTiming
 from media_janitor import MediaJanitor
@@ -64,6 +65,10 @@ from proxy import normalize_server, request_proxy_context, split_proxy_url
 
 import sys
 log = logging.getLogger("muse2api")
+# Muse 媒体后端临时过载（503 / 暂时不可用）自动重试参数。
+BUSY_RETRIES = max(0, int(os.environ.get("MUSE2API_BUSY_RETRIES", "3")))
+BUSY_RETRY_DELAY = max(0.0, float(os.environ.get("MUSE2API_BUSY_RETRY_DELAY", "20")))
+BUSY_RETRY_MIN_REMAINING = max(0.0, float(os.environ.get("MUSE2API_BUSY_RETRY_MIN_REMAINING", "180")))
 log.setLevel(logging.INFO)
 if not log.handlers:
     _h = logging.StreamHandler(sys.stdout)
@@ -1342,14 +1347,30 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
     try:
         if on_acquired:
             _generation_callback(on_acquired)
-        for attempt in range(2):
+        # 普通异常最多尝试 2 次；Muse 媒体服务临时过载（503）最多额外重试 BUSY_RETRIES 次。
+        attempt_limit, busy_used, attempt, first_busy = 2, 0, -1, None
+        while True:
+            attempt += 1
+            busy = isinstance(last_exc, MuseServiceBusyError)
+            if busy:
+                first_busy = first_busy or last_exc
+            if busy and busy_used < BUSY_RETRIES:
+                busy_used += 1
+                attempt_limit += 1
+            if attempt >= attempt_limit:
+                break
             # 保留原始错误（包括超时边界处的拒绝或上游超时），不被外层通用超时覆盖。
             if ((isinstance(last_exc, MuseModelRefusalError)
                     and not isinstance(last_exc, MuseQuotaLimitError))
                     or time.monotonic() >= deadline):
                 if last_exc is not None:
-                    raise last_exc
+                    break
                 raise MuseGenerationError("生成时限已到（不含排队时间），已停止等待")
+            if busy:
+                if deadline - time.monotonic() < BUSY_RETRY_DELAY + BUSY_RETRY_MIN_REMAINING:
+                    break
+                log.warning("Muse 媒体服务暂时不可用，%.0f 秒后第 %d 次重试", BUSY_RETRY_DELAY, attempt + 1)
+                time.sleep(BUSY_RETRY_DELAY)
             if attempt > 0:
                 old_id = cur_acc["id"] if cur_acc else None
                 if old_id:
@@ -1360,9 +1381,11 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
                 except (MuseAuthError, MuseGenerationError):
                     raise last_exc
                 cur_acc = alt
-                if not alt or (old_id and alt["id"] == old_id):
+                # 503 过载与单账号无关，单号池时允许同号重试。
+                if not alt or (old_id and alt["id"] == old_id and not busy):
                     break
-                log.info("【生图/视频自动切号】切换到备用账号 %s (%s) 重试...", cur_acc.get("label"), cur_acc["id"])
+                if old_id and cur_acc["id"] != old_id:
+                    log.info("【生图/视频自动切号】切换到备用账号 %s (%s) 重试...", cur_acc.get("label"), cur_acc["id"])
             _generation_callback(on_account, cur_acc["id"], attempt + 1)
             rediscovered = False
             while True:
@@ -1440,6 +1463,10 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
                     break
             if on_error:
                 _generation_callback(on_error, str(last_exc))
+        # 过载重试期间若只因超时退出，优先保留根因（上游过载）而非笼统超时。
+        if first_busy is not None and not isinstance(last_exc, (MuseServiceBusyError, MuseModelRefusalError,
+                                                                 MuseAuthError)):
+            raise first_busy
         raise last_exc
     finally:
         if cur_acc:
