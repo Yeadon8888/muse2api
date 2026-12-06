@@ -55,14 +55,20 @@ from engine import (ESSENTIAL_COOKIES, MAX_REFERENCE_IMAGE_BYTES,
                     REFERENCE_MIME_EXT, MuseAuthError, MuseEngine, MuseGenerationError,
                     MuseModelRefusalError, MuseQuotaLimitError, RefImageSafetyError,
                     reference_kind)
-from engine import MuseProxyError, MuseSessionUnavailable, MuseWorkspaceUnavailable
+from engine import (MuseProxyError, MuseServiceBusyError,
+                    MuseSessionUnavailable, MuseWorkspaceUnavailable)
 from store import Store, account_expiry, min_expiry
+from generation_timing import QueuePolicy, QueueSettings, TaskTiming
 from media_janitor import MediaJanitor
 from media_offload import MediaOffload
 from proxy import normalize_server, request_proxy_context, split_proxy_url
 
 import sys
 log = logging.getLogger("muse2api")
+# Muse 媒体后端临时过载（503 / 暂时不可用）自动重试参数。
+BUSY_RETRIES = max(0, int(os.environ.get("MUSE2API_BUSY_RETRIES", "3")))
+BUSY_RETRY_DELAY = max(0.0, float(os.environ.get("MUSE2API_BUSY_RETRY_DELAY", "20")))
+BUSY_RETRY_MIN_REMAINING = max(0.0, float(os.environ.get("MUSE2API_BUSY_RETRY_MIN_REMAINING", "180")))
 log.setLevel(logging.INFO)
 if not log.handlers:
     _h = logging.StreamHandler(sys.stdout)
@@ -83,7 +89,7 @@ from fastapi.middleware.cors import CORSMiddleware  # noqa: E402
 
 app.add_middleware(CORSMiddleware,
                    allow_origins=["*"],
-                   allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
+                   allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
                    allow_headers=["*"],
                    expose_headers=["*"],
                    max_age=600)
@@ -168,13 +174,15 @@ class AccountPoolManager:
 
     def acquire(self, account_id: str | None = None, preferred_id: str | None = None,
                 rotate: bool = True, force_rotate: bool = False,
-                timeout: float = 60.0, record_use: bool = True,
-                task_kind: str | None = None) -> dict:
-        deadline = time.monotonic() + timeout
+                timeout: float | None = 60.0, record_use: bool = True,
+                task_kind: str | None = None,
+                exclude_ids: set[str] | list[str] | None = None) -> dict | None:
+        deadline = None if timeout is None else time.monotonic() + timeout
+        extra_excluded = set(exclude_ids or ())
         with self.cond:
             while True:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
+                remaining = None if deadline is None else deadline - time.monotonic()
+                if remaining is not None and remaining <= 0:
                     raise MuseGenerationError("等待空闲账号超时，当前所有账号均处于繁忙中")
 
                 if account_id:
@@ -195,12 +203,13 @@ class AccountPoolManager:
                         self.busy_accounts.add(account_id)
                         return acc
                 else:
-                    pref = preferred_id if preferred_id not in self.busy_accounts else None
+                    blocked = self.busy_accounts | extra_excluded
+                    pref = preferred_id if preferred_id not in blocked else None
                     pick_kwargs = dict(
                         preferred_id=pref,
                         rotate=rotate,
                         force_rotate=force_rotate,
-                        exclude_ids=self.busy_accounts,
+                        exclude_ids=blocked,
                         record_use=record_use,
                     )
                     if task_kind:
@@ -226,7 +235,26 @@ class AccountPoolManager:
                     raise MuseQuotaLimitError(
                         _quota_circuit_message(quota_remaining, task_kind), kind=task_kind)
 
-                self.cond.wait(timeout=min(remaining, 0.5))
+                if extra_excluded:
+                    # 重试换号时：若除已失败账号外，还有其他未冷却的健康账号（只是暂时正忙），
+                    # 继续阻塞等它空出来接手；若池里根本没有其他可用备用号，立即返回 None 避免干等超时。
+                    ws_fn = getattr(self.store, "workspace_cooldown_remaining", None)
+                    q_fn = getattr(self.store, "quota_cooldown_remaining", None)
+                    f_fn = getattr(self.store, "failure_cooldown_remaining", None)
+                    ws_enabled = getattr(getattr(self.store, "cfg", None),
+                                         "workspace_circuit_breaker_enabled", True)
+                    other_ready = [
+                        a for a in live
+                        if a["id"] not in extra_excluded
+                        and a.get("ok") is not False
+                        and (not ws_enabled or not ws_fn or ws_fn(a) == 0)
+                        and (not task_kind or not q_fn or q_fn(a, task_kind) == 0)
+                        and (not f_fn or f_fn(a) == 0)
+                    ]
+                    if not other_ready:
+                        return None
+
+                self.cond.wait(timeout=0.5 if remaining is None else min(remaining, 0.5))
 
     def release(self, account_id: str | None):
         if not account_id:
@@ -239,6 +267,7 @@ class AccountPoolManager:
 GEN_LOCK = ConcurrencyLock(limit=CFG.max_concurrency)
 ACCOUNT_POOL = AccountPoolManager(store)
 IMAGE_TASK_LOCK = threading.Lock()
+QUEUE_POLICY = QueuePolicy(os.path.join(CFG.data_dir, "generation-queue.json"))
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
 
@@ -1261,26 +1290,38 @@ def _pos(v) -> bool:
         return False
 
 
+def _generation_callback(callback, *args):
+    if callback:
+        try:
+            callback(*args)
+        except Exception as exc:
+            log.warning("任务元数据回调异常: %s", type(exc).__name__)
+
+
 def _run_generation(prompt: str, kind: str, timeout: int,
                     account_id: str | None = None, on_progress=None,
                     reference_image: str | None = None,
                     reference_images: list[str] | None = None,
-                    on_acquired=None) -> tuple[dict, str | None]:
+                    on_acquired=None, on_account=None, on_queue=None,
+                    on_error=None) -> tuple[dict, str | None]:
     # Browser ownership covers account selection, retry and cleanup, not just generate().
     _raise_if_workspace_circuit_open()
     _raise_if_quota_circuit_open(kind)
-    deadline = time.monotonic() + max(1, timeout)
-    if not GEN_LOCK.acquire(timeout=max(1, timeout)):
-        raise MuseGenerationError("等待浏览器队列超时，请稍后重试")
+    if not any(a.get("enabled", True) and a.get("cookies") for a in store.accounts):
+        raise MuseGenerationError("没有可用的生成账号，请检查账号池")
+    queue_timeout = QUEUE_POLICY.settings()["queue_timeout"]
+    t0 = time.monotonic()
+    acquired = GEN_LOCK.acquire(timeout=queue_timeout or None)
+    queued = time.monotonic() - t0
+    _generation_callback(on_queue, queued)
+    if not acquired:
+        raise MuseGenerationError("排队时限已到，尚未开始生成；请稍后重试或调整独立排队时限")
     try:
-        if on_acquired:
-            try:
-                on_acquired()
-            except Exception:
-                pass
         return _run_generation_locked(prompt, kind, timeout, account_id,
                                       on_progress, reference_image, reference_images,
-                                      deadline=deadline)
+                                      on_acquired=on_acquired, on_account=on_account,
+                                      on_queue=on_queue, on_error=on_error,
+                                      queued=queued, queue_timeout=queue_timeout)
     finally:
         GEN_LOCK.release()
 
@@ -1289,8 +1330,26 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
                     account_id: str | None = None, on_progress=None,
                     reference_image: str | None = None,
                     reference_images: list[str] | None = None,
-                    deadline=None) -> tuple[dict, str | None]:
-    remaining_wait = int(deadline - time.monotonic()) if deadline is not None else timeout
+                    deadline=None, on_acquired=None, on_account=None,
+                    on_queue=None, on_error=None, queued=0.0,
+                    queue_timeout=None) -> tuple[dict, str | None]:
+    if queue_timeout is None:
+        queue_timeout = QUEUE_POLICY.settings()["queue_timeout"]
+
+    def lease(**kwargs):
+        nonlocal queued, deadline
+        remaining = max(0.001, queue_timeout - queued) if queue_timeout else None
+        t0 = time.monotonic()
+        try:
+            return ACCOUNT_POOL.acquire(timeout=remaining, **kwargs)
+        finally:
+            waited = time.monotonic() - t0
+            queued += waited
+            # 重试换号等待同样走独立排队预算，不扣减本次生成时限。
+            if deadline is not None:
+                deadline += waited
+            _generation_callback(on_queue, queued)
+
     preferred_id = getattr(engine, "current_acc_id", None)
     if kind == "video" and not account_id:
         # Prefer the last account that completed a video; session health alone is insufficient.
@@ -1299,37 +1358,68 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
             if task.get("kind") != "video" or task.get("status") != "completed" or not task.get("account"):
                 continue
             candidate = store.get_account(task["account"])
-            if candidate and candidate.get("enabled", True) and candidate.get("ok") is not False:
+            if (candidate and candidate.get("enabled", True) and candidate.get("ok") is not False
+                    and store.failure_cooldown_remaining(candidate) == 0):
                 preferred_id = candidate["id"]
                 break
-    acc = ACCOUNT_POOL.acquire(account_id=account_id,
-                               preferred_id=preferred_id,
-                               timeout=max(1, remaining_wait), task_kind=kind)
-    cur_acc = acc
+    cur_acc = lease(account_id=account_id, preferred_id=preferred_id,
+                    rotate=True, task_kind=kind)
+    if deadline is None:
+        deadline = time.monotonic() + max(1, timeout)
     last_exc = None
+    tried_ids: set[str] = set()
     try:
-        for attempt in range(2):
-            if deadline is not None and time.monotonic() >= deadline:
-                raise MuseGenerationError("任务总等待时限已到，停止重试")
-            if attempt > 0:
-                if (isinstance(last_exc, MuseModelRefusalError)
-                        and not isinstance(last_exc, MuseQuotaLimitError)):
+        if on_acquired:
+            _generation_callback(on_acquired)
+        # 普通异常最多尝试 2 次；Muse 媒体服务临时过载（503）最多额外重试 BUSY_RETRIES 次。
+        attempt_limit, busy_used, attempt, first_busy = 2, 0, -1, None
+        while True:
+            attempt += 1
+            busy = isinstance(last_exc, MuseServiceBusyError)
+            if busy:
+                first_busy = first_busy or last_exc
+            if busy and busy_used < BUSY_RETRIES:
+                busy_used += 1
+                attempt_limit += 1
+            if attempt >= attempt_limit:
+                break
+            terminal_refusal = (
+                isinstance(last_exc, MuseModelRefusalError)
+                and not getattr(last_exc, "retryable", False)
+                and not isinstance(last_exc, MuseQuotaLimitError)
+            )
+            # 保留原始错误（包括超时边界处的拒绝或上游超时），不被外层通用超时覆盖。
+            if terminal_refusal or time.monotonic() >= deadline:
+                if last_exc is not None:
                     break
+                raise MuseGenerationError("生成时限已到（不含排队时间），已停止等待")
+            if busy:
+                if deadline - time.monotonic() < BUSY_RETRY_DELAY + BUSY_RETRY_MIN_REMAINING:
+                    break
+                log.warning("Muse 媒体服务暂时不可用，%.0f 秒后第 %d 次重试", BUSY_RETRY_DELAY, attempt + 1)
+                time.sleep(BUSY_RETRY_DELAY)
+            if attempt > 0:
                 old_id = cur_acc["id"] if cur_acc else None
                 if old_id:
+                    if not busy:
+                        tried_ids.add(old_id)
                     ACCOUNT_POOL.release(old_id)
                 cur_acc = None
-                rem = int(deadline - time.monotonic()) if deadline is not None else timeout
-                if rem <= 0:
-                    break
-                alt = ACCOUNT_POOL.acquire(rotate=True, force_rotate=True, timeout=rem,
-                                           task_kind=kind)
-                if not alt or (old_id and alt["id"] == old_id):
-                    if alt:
-                        cur_acc = alt
-                    break
+                try:
+                    lease_kwargs = dict(rotate=True, force_rotate=True, task_kind=kind)
+                    if not busy and tried_ids:
+                        # 排除已失败账号，让调度器真正等待其他健康号空闲接手，不再秒捞原号放弃。
+                        lease_kwargs["exclude_ids"] = tried_ids
+                    alt = lease(**lease_kwargs)
+                except (MuseAuthError, MuseGenerationError):
+                    raise last_exc
                 cur_acc = alt
-                log.info("【生图/视频自动切号】切换到备用账号 %s (%s) 重试...", cur_acc.get("label"), cur_acc["id"])
+                # 503 过载与单账号无关，单号池时允许同号重试；账号侧故障无其他备用号时终止。
+                if not alt or (old_id and alt["id"] == old_id and not busy):
+                    break
+                if old_id and cur_acc["id"] != old_id:
+                    log.info("【生图/视频自动切号】切换到备用账号 %s (%s) 重试...", cur_acc.get("label"), cur_acc["id"])
+            _generation_callback(on_account, cur_acc["id"], attempt + 1)
             rediscovered = False
             while True:
                 try:
@@ -1338,9 +1428,9 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
                     if refreshed:
                         cur_acc = refreshed
                     engine.start()
-                    remaining = int(deadline - time.monotonic()) if deadline is not None else timeout
+                    remaining = deadline - time.monotonic()
                     if remaining <= 0:
-                        raise MuseGenerationError("任务总等待时限已到，停止重试")
+                        raise MuseGenerationError("生成准备超时（不含排队时间），尚未发送本次提示词")
                     refs = list(reference_images or [])
                     engine_kwargs = {}
                     if len(refs) == 1 and not reference_image:
@@ -1352,6 +1442,8 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
                                           account_id=cur_acc["id"], on_progress=on_progress,
                                           reference_image=reference_image, **engine_kwargs)
                     store.mark(cur_acc["id"], True, "")
+                    if hasattr(store, "clear_failure_cooldown"):
+                        store.clear_failure_cooldown(cur_acc["id"])
                     _sync_cookies(cur_acc["id"])
                     return res, cur_acc["id"]
                 except MuseAuthError as exc:
@@ -1392,9 +1484,43 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
                     )
                     engine.close_current_page()
                     break
+                except MuseServiceBusyError as exc:
+                    # 上游媒体服务 503/过载与单账号无关，不累计单账号软冷却。
+                    last_exc = exc
+                    store.mark(cur_acc["id"], True, f"上游过载: {str(exc)[:160]}")
+                    try:
+                        engine.reset_thread()
+                    except Exception:
+                        pass
+                    break
+                except MuseModelRefusalError as exc:
+                    last_exc = exc
+                    if getattr(exc, "retryable", False):
+                        store.mark(cur_acc["id"], True, f"任务异常: {str(exc)[:200]}")
+                        if hasattr(store, "record_account_failure"):
+                            store.record_account_failure(
+                                cur_acc["id"],
+                                getattr(CFG, "failure_cooldown_threshold", 2),
+                                getattr(CFG, "failure_cooldown_seconds", 300),
+                                note=str(exc),
+                            )
+                    else:
+                        store.mark(cur_acc["id"], True, f"模型拒绝: {str(exc)[:160]}")
+                    try:
+                        engine.reset_thread()
+                    except Exception:
+                        pass
+                    break
                 except MuseGenerationError as exc:
                     last_exc = exc
-                    store.mark(cur_acc["id"], True, f"任务异常: {str(exc)[:60]}")
+                    store.mark(cur_acc["id"], True, f"任务异常: {str(exc)[:200]}")
+                    if hasattr(store, "record_account_failure"):
+                        store.record_account_failure(
+                            cur_acc["id"],
+                            getattr(CFG, "failure_cooldown_threshold", 2),
+                            getattr(CFG, "failure_cooldown_seconds", 300),
+                            note=str(exc),
+                        )
                     try:
                         engine.reset_thread()
                     except Exception:
@@ -1403,7 +1529,20 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
                 except Exception as exc:  # noqa: BLE001
                     engine.close_current_page()
                     last_exc = MuseGenerationError(f"生成失败: {exc}")
+                    if hasattr(store, "record_account_failure"):
+                        store.record_account_failure(
+                            cur_acc["id"],
+                            getattr(CFG, "failure_cooldown_threshold", 2),
+                            getattr(CFG, "failure_cooldown_seconds", 300),
+                            note=str(exc),
+                        )
                     break
+            if on_error:
+                _generation_callback(on_error, str(last_exc))
+        # 过载重试期间若只因超时退出，优先保留根因（上游过载）而非笼统超时。
+        if first_busy is not None and not isinstance(last_exc, (MuseServiceBusyError, MuseModelRefusalError,
+                                                                 MuseAuthError)):
+            raise first_busy
         raise last_exc
     finally:
         if cur_acc:
@@ -1496,29 +1635,30 @@ def _queue_image(req: ImageRequest, prompt: str, reference_images: list[str],
         task = store.create_task("image", req.prompt)
         tid = task["id"]
         store.update_task(tid, api_prompt=prompt, size=req.size,
-                          response_format=req.response_format, progress=0,
+                          response_format=req.response_format, progress=0, queue_elapsed=0.0,
                           image_request_key=key_hash, image_request_hash=request_hash)
 
     def worker():
-        timing = {"t0": time.time()}
+        timing = TaskTiming(store, tid)
         def _on_acquired():
-            timing["t0"] = time.time()
-            store.update_task(tid, status="processing", progress=5)
+            timing.acquired()
+            store.update_task(tid, progress=5)
         try:
             res, acc_id = _run_generation(
                 prompt, "image", req.timeout or CFG.image_timeout,
                 reference_images=reference_images,
                 on_progress=lambda p: store.update_task(tid, progress=p),
-                on_acquired=_on_acquired)
+                on_acquired=_on_acquired, on_account=timing.account,
+                on_queue=timing.queued, on_error=timing.error)
             # Store only media metadata, not large base64 payloads or reference credentials.
             store.update_task(tid, status="completed", progress=100, account=acc_id,
-                              elapsed=round(time.time() - timing["t0"], 1),
+                              **timing.finish(),
                               url=media_url(res["filename"]),
                               result={**{k: res[k] for k in ("filename", "size", "kind")},
                                       "url": media_url(res["filename"])})
         except Exception as exc:  # noqa: BLE001
             store.update_task(tid, status="failed", error=str(exc),
-                              elapsed=round(time.time() - timing["t0"], 1))
+                              **timing.finish())
 
     threading.Thread(target=worker, daemon=True).start()
     return JSONResponse(status_code=202, content={
@@ -1675,24 +1815,26 @@ async def create_video(req: VideoRequest, _=Depends(auth)):
     prompt = build_video_prompt(req, _reference_kinds(ref_images))
     timeout = req.timeout or CFG.video_timeout
     task = store.create_task("video", req.prompt)
-    store.update_task(task["id"], api_prompt=prompt)
+    store.update_task(task["id"], api_prompt=prompt, queue_elapsed=0.0)
 
     store.update_task(task["id"], progress=10)
 
     def worker():
-        timing = {"t0": time.time()}
+        timing = TaskTiming(store, task["id"])
         def _on_acquired():
-            timing["t0"] = time.time()
-            store.update_task(task["id"], status="processing", progress=15)
+            timing.acquired()
+            store.update_task(task["id"], progress=15)
         try:
             def prog_cb(p):
                 store.update_task(task["id"], progress=p)
             res, acc_id = _run_generation(prompt, "video", timeout, on_progress=prog_cb,
-                                          reference_images=ref_images, on_acquired=_on_acquired)
+                                          reference_images=ref_images, on_acquired=_on_acquired,
+                                          on_account=timing.account, on_queue=timing.queued,
+                                          on_error=timing.error)
             media_offload.publish(res["filename"])
             vurl = media_url(res["filename"])
             store.update_task(task["id"], status="completed", progress=100, account=acc_id,
-                              elapsed=round(time.time() - timing["t0"], 1),
+                              **timing.finish(),
                               url=vurl,
                               video={"url": vurl},
                               result={"url": vurl,
@@ -1700,7 +1842,7 @@ async def create_video(req: VideoRequest, _=Depends(auth)):
                                       "bytes": res["size"], "kind": res["kind"]})
         except Exception as exc:  # noqa: BLE001
             store.update_task(task["id"], status="failed",
-                              elapsed=round(time.time() - timing["t0"], 1), error=str(exc))
+                              **timing.finish(), error=str(exc))
 
     threading.Thread(target=worker, daemon=True).start()
     return {"id": task["id"], "task_id": task["id"], "object": "video.task", "status": "queued",
@@ -2049,6 +2191,17 @@ def get_media(name: str, request: Request):
     return FileResponse(p)
 
 
+@app.get("/admin/generation-queue")
+def get_generation_queue(_=Depends(auth)):
+    return QUEUE_POLICY.settings()
+
+
+@app.put("/admin/generation-queue")
+def save_generation_queue(req: QueueSettings, _=Depends(auth)):
+    QUEUE_POLICY.save(req)
+    return QUEUE_POLICY.settings()
+
+
 # ------------------------- 管理：总览 -------------------------
 _TASK_PROMPT_PREVIEW = 300
 
@@ -2069,6 +2222,7 @@ def admin_status(_=Depends(auth)):
     return {
         "accounts": store.list_accounts(),
         "stats": store.stats(),
+        "generation_queue": QUEUE_POLICY.settings(),
         "tasks": [_task_summary(t) for t in store.list_tasks(20)],
         "media_count": len(os.listdir(CFG.media_dir))
         if os.path.isdir(CFG.media_dir) else 0,
@@ -2163,6 +2317,9 @@ def patch_account(aid: str, req: AccountPatch, _=Depends(auth)):
                 engine._last_http_renew.pop(aid, None)
             _PROXY_TEST_RECEIPTS.pop(aid, None)
         acc = store.update_account(aid, **changes)
+        if req.enabled is True and hasattr(store, "clear_failure_cooldown"):
+            store.clear_failure_cooldown(aid)
+        ACCOUNT_POOL.cond.notify_all()
         return store.public_account(acc)
 
 
@@ -2239,6 +2396,16 @@ def clear_account_quota_cooldown(aid: str, kind: str | None = None, _=Depends(au
         ACCOUNT_POOL.cond.notify_all()
     return {"cleared": True, "id": aid, "kind": kind or "all",
             "account": store.public_account(account)}
+
+
+@app.delete("/admin/accounts/{aid}/failure-cooldown")
+def clear_account_failure_cooldown(aid: str, _=Depends(auth)):
+    account = store.clear_failure_cooldown(aid)
+    if not account:
+        raise HTTPException(404, "账号不存在")
+    with ACCOUNT_POOL.cond:
+        ACCOUNT_POOL.cond.notify_all()
+    return {"cleared": True, "id": aid, "account": store.public_account(account)}
 
 
 @app.post("/admin/accounts/{aid}/test")

@@ -148,6 +148,8 @@ class Store:
             item["video_quota_cooldown_remaining_seconds"] = self.quota_cooldown_remaining(a, "video")
             item["image_quota_cooldown_remaining_seconds"] = self.quota_cooldown_remaining(a, "image")
             item["any_quota_cooldown_remaining_seconds"] = self.quota_cooldown_remaining(a, "any")
+            item["failure_cooldown_remaining_seconds"] = self.failure_cooldown_remaining(a)
+            item["consecutive_failures"] = int(a.get("consecutive_failures") or 0)
             out.append(item)
         return out
 
@@ -251,6 +253,49 @@ class Store:
         positive = [value for value in remaining if value > 0]
         return len(positive) == len(live), min(positive) if positive else 0
 
+    @staticmethod
+    def failure_cooldown_remaining(account: dict, now: float | None = None) -> int:
+        """返回单账号连续任务异常触发的软冷却剩余秒数；到期后自动恢复调度。"""
+        try:
+            until = float(account.get("failure_cooldown_until") or 0)
+        except (TypeError, ValueError):
+            return 0
+        return max(0, math.ceil(until - (time.time() if now is None else now)))
+
+    def record_account_failure(self, aid: str, threshold: int = 2,
+                               cooldown_seconds: int = 300,
+                               note: str = "") -> dict | None:
+        """累计账号连续可重试异常；达到阈值后进入短时软冷却，避免持续拖垮队列。"""
+        with _LOCK:
+            now = time.time()
+            for a in self.accounts:
+                if a["id"] != aid:
+                    continue
+                streak = int(a.get("consecutive_failures") or 0) + 1
+                a["consecutive_failures"] = streak
+                a["last_failure_at"] = int(now)
+                if cooldown_seconds > 0 and streak >= max(1, threshold):
+                    a["failure_cooldown_until"] = now + cooldown_seconds
+                    if note:
+                        a["note"] = f"连续异常冷却({streak}次): {note[:180]}"
+                _write(self.cfg.accounts_file, self.accounts)
+                return a
+        return None
+
+    def clear_failure_cooldown(self, aid: str) -> dict | None:
+        """任务成功或管理员手动重置后，清零连续异常计数并解除软冷却。"""
+        with _LOCK:
+            for a in self.accounts:
+                if a["id"] != aid:
+                    continue
+                changed = bool(a.get("consecutive_failures") or a.get("failure_cooldown_until"))
+                a["consecutive_failures"] = 0
+                a["failure_cooldown_until"] = 0
+                if changed:
+                    _write(self.cfg.accounts_file, self.accounts)
+                return a
+        return None
+
     def delete_account(self, aid: str) -> bool:
         with _LOCK:
             n = len(self.accounts)
@@ -263,15 +308,20 @@ class Store:
                      exclude_ids: set[str] | list[str] | None = None,
                      record_use: bool = True, task_kind: str | None = None) -> dict | None:
         """选择可用账号：优先复用当前已预热的健康账号（减少切号重连耗时），每满 15 次或遇错自动轮转。
-        exclude_ids: 需要排除的账号 ID 集合（例如正在被其他并发线程占用的账号）。"""
+        exclude_ids: 需要排除的账号 ID 集合（例如正在被其他并发线程占用或本次已失败的账号）。"""
         with _LOCK:
-            live = [a for a in self.accounts
-                    if a.get("enabled", True) and a.get("cookies")
-                    and self.workspace_cooldown_remaining(a) == 0
-                    and (not task_kind or self.quota_cooldown_remaining(a, task_kind) == 0)]
-            if not live:
+            all_live = [a for a in self.accounts
+                        if a.get("enabled", True) and a.get("cookies")
+                        and self.workspace_cooldown_remaining(a) == 0
+                        and (not task_kind or self.quota_cooldown_remaining(a, task_kind) == 0)]
+            if not all_live:
                 return None
-            any_healthy = any(a.get("ok") is not False for a in live)
+            any_healthy = any(a.get("ok") is not False for a in all_live)
+            any_healthy_ready = any(
+                a.get("ok") is not False and self.failure_cooldown_remaining(a) == 0
+                for a in all_live
+            )
+            live = all_live
             blocked = set(exclude_ids or [])
             if exclude_id:
                 blocked.add(exclude_id)
@@ -280,13 +330,14 @@ class Store:
                 if available:
                     live = available
                 elif exclude_ids is not None:
-                    # 并发模式下要求避开所有繁忙账号，但当前无剩余空闲账号
+                    # 并发/排除模式下要求避开所有繁忙或已尝试账号，当前无剩余空闲账号
                     return None
                 elif len(live) > 1:
                     live = [a for a in live if a["id"] != exclude_id] or live
             if preferred_id and not force_rotate:
                 for a in live:
-                    if a["id"] == preferred_id and a.get("ok") is not False:
+                    if (a["id"] == preferred_id and a.get("ok") is not False
+                            and (not any_healthy_ready or self.failure_cooldown_remaining(a) == 0)):
                         sticky_n = getattr(self, "_sticky_count", 0) if getattr(self, "_sticky_id", None) == preferred_id else 0
                         if not rotate or sticky_n < 15:
                             self._sticky_id = preferred_id
@@ -297,11 +348,28 @@ class Store:
                                 _write(self.cfg.accounts_file, self.accounts)
                             return a
             healthy = [a for a in live if a.get("ok") is not False]
+            healthy_ready = [a for a in healthy if self.failure_cooldown_remaining(a) == 0]
+            if not healthy_ready and any_healthy_ready and exclude_ids is not None:
+                # 并发模式：还有未处于软冷却的健康账号（只是暂时繁忙），等待它释放，
+                # 避免把任务派给刚连续异常冷却或已判定会话失效的账号。
+                return None
             if not healthy and any_healthy and exclude_ids is not None:
                 # 并发模式：健康账号只是暂时繁忙，等待它释放，而不是派给已判定会话失效的账号。
                 return None
-            candidates = healthy if healthy else live
-            candidates.sort(key=lambda a: (a.get("last_used") or 0.0, a.get("use_count") or 0))
+            if healthy_ready:
+                candidates = healthy_ready
+                candidates.sort(key=lambda a: (a.get("last_used") or 0.0, a.get("use_count") or 0))
+            elif healthy:
+                # 所有健康账号都处于软冷却时优雅降级，按最早冷却到期排序，不卡死整个池。
+                candidates = healthy
+                candidates.sort(key=lambda a: (
+                    float(a.get("failure_cooldown_until") or 0.0),
+                    a.get("last_used") or 0.0,
+                    a.get("use_count") or 0,
+                ))
+            else:
+                candidates = live
+                candidates.sort(key=lambda a: (a.get("last_used") or 0.0, a.get("use_count") or 0))
             acc = candidates[0]
             self._sticky_id = acc["id"]
             self._sticky_count = 1

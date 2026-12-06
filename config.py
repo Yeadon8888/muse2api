@@ -125,6 +125,13 @@ class Config:
     image_quota_cooldown_hours: float = field(
         default_factory=lambda: max(0.0, float(_env("MUSE2API_IMAGE_QUOTA_COOLDOWN_HOURS", "24"))))
 
+    # 单账号连续发生可重试异常（如 Still sending、账号侧非拒答纯文本）达到阈值后，
+    # 短暂软冷却该账号，优先把队列交给其他健康号；冷却到期、成功出片或重新启用后自动恢复。
+    failure_cooldown_threshold: int = field(
+        default_factory=lambda: max(1, int(_env("MUSE2API_FAIL_COOLDOWN_THRESHOLD", "2"))))
+    failure_cooldown_seconds: int = field(
+        default_factory=lambda: max(0, int(_env("MUSE2API_FAIL_COOLDOWN_SECONDS", "300"))))
+
     # 参考图输入默认只允许调用方直接提供数据和公网 URL。
     # 仅可信单用户部署可显式设为 1 恢复服务器本地文件或私网抓取。
     ref_image_local_files: bool = field(

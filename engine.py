@@ -263,7 +263,19 @@ class MuseWorkspaceUnavailable(MuseGenerationError):
 
 
 class MuseModelRefusalError(MuseGenerationError):
-    """Muse completed the turn with text instead of the requested media."""
+    """Muse completed the turn with text instead of the requested media.
+
+    retryable=True 表示回复并非政策/地区/安全拒答，而是账号侧工作区记忆或未调用生成工具
+    导致的纯文本回复，允许换用其他账号重试并计入该账号连续异常冷却。
+    """
+
+    def __init__(self, message: str, retryable: bool = False):
+        super().__init__(message)
+        self.retryable = bool(retryable)
+
+
+class MuseServiceBusyError(MuseGenerationError):
+    """Muse 媒体后端临时过载（503 / 暂时不可用）；非提示词拒答或账号失效，可短暂等待后重试。"""
 
 
 class MuseQuotaLimitError(MuseModelRefusalError):
@@ -483,11 +495,18 @@ class MuseEngine:
                     except Exception:
                         pass
 
+            if self.proc is not None or getattr(self, "_log", None) is not None:
+                self._reap_proc()
+
             os.makedirs(self.cfg.data_dir, exist_ok=True)
             self._log = open(os.path.join(self.cfg.data_dir, "chromium.log"), "ab", buffering=0)
             cwd_dir = self.cfg.home_dir if (self.cfg.home_dir and os.path.isdir(self.cfg.home_dir)) else None
-            self.proc = subprocess.Popen(args, stdout=self._log, stderr=subprocess.STDOUT,
-                                         env=env, cwd=cwd_dir)
+            try:
+                self.proc = subprocess.Popen(args, stdout=self._log, stderr=subprocess.STDOUT,
+                                             env=env, cwd=cwd_dir)
+            except OSError:
+                self._reap_proc()
+                raise
             last = None
             for _ in range(90):
                 try:
@@ -497,7 +516,32 @@ class MuseEngine:
                 except Exception as exc:  # noqa: BLE001
                     last = exc
                     time.sleep(1)
+            self._reap_proc()
             raise MuseGenerationError(f"Chromium 启动失败: {last}")
+
+    def _reap_proc(self, terminate_timeout: float = 10, kill_timeout: float = 5):
+        proc = self.proc
+        self.proc = None
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=terminate_timeout)
+            except Exception:  # noqa: BLE001
+                try:
+                    proc.kill()
+                except Exception:  # noqa: BLE001
+                    pass
+                try:
+                    proc.wait(timeout=kill_timeout)
+                except Exception:  # noqa: BLE001
+                    pass
+        log_f = getattr(self, "_log", None)
+        self._log = None
+        if log_f is not None:
+            try:
+                log_f.close()
+            except Exception:  # noqa: BLE001
+                pass
 
     def stop(self):
         with self._start_lock:
@@ -515,16 +559,7 @@ class MuseEngine:
                 except Exception:
                     pass
                 self.browser = None
-            if self.proc and self.proc.poll() is None:
-                self.proc.terminate()
-                try:
-                    self.proc.wait(timeout=10)
-                except Exception:  # noqa: BLE001
-                    self.proc.kill()
-            self.proc = None
-            if self._log is not None:
-                self._log.close()
-                self._log = None
+            self._reap_proc()
             with self._contexts_lock:
                 relays = list(self._proxy_relays)
                 self._proxy_relays.clear()
@@ -1662,8 +1697,12 @@ class MuseEngine:
                         quota_error = detect_quota_limit(clean, expect)
                         if quota_error:
                             raise quota_error
+                        if self._media_service_busy(cur_txt):
+                            raise MuseServiceBusyError(
+                                f"Muse 媒体服务暂时不可用（上游过载/503），本次未生成媒体: {clean}")
                         raise MuseModelRefusalError(
-                            f"模型未生成媒体，仅返回文本: {clean}")
+                            f"模型未生成媒体，仅返回文本: {clean}",
+                            retryable=not self._is_terminal_refusal(cur_txt))
                 else:
                     txt_stable = 0
             else:
@@ -1712,6 +1751,49 @@ class MuseEngine:
             r"\b(?:generated|created|rendered|completed|ready)\b|"
             r"\b(?:generated|created|rendered|completed)\b[^.\n]{0,32}"
             r"\b(?:video|clip|image|picture|animation)\b", text, re.I))
+
+    # Muse 媒体后端过载时会用自然语言回报（如 "视频服务过载（503）" / "暂时不可用"）。
+    _SERVICE_BUSY_RE = re.compile(
+        r"(?:\b50[234]\b|过载|超载|繁忙|拥挤|"
+        r"(?:服务|接口|后端|那边)[^。！？!?\n]{0,12}(?:暂时)?(?:不可用|无法使用|出错|返回(?:了)?(?:错误|不可用))|"
+        r"暂时不可用|暂不可用|"
+        r"\boverload(?:ed)?\b|\btemporarily unavailable\b|\bservice unavailable\b|"
+        r"\b(?:service|server|backend)\b[^.\n]{0,40}\b(?:unavailable|down|busy|error)\b)",
+        re.I)
+    # 地区/政策/额度问题不属于临时过载，即使附带“稍后再试”也不能当过载重试。
+    _SERVICE_BUSY_EXCLUDE_RE = re.compile(
+        r"国家|地区|country|region|违规|政策|policy|安全|safety|不允许|not allowed|"
+        r"额度|积分|credits?\b|quota|上限|limit reached",
+        re.I)
+
+    @classmethod
+    def _media_service_busy(cls, text: str) -> bool:
+        """仅在回复明确指向 Muse 媒体服务临时过载/不可用时返回 True。"""
+        clean = cls._clean_model_text(text, limit=2000)
+        if not clean or cls._SERVICE_BUSY_EXCLUDE_RE.search(clean):
+            return False
+        return bool(cls._SERVICE_BUSY_RE.search(clean))
+
+    # 明确的内容政策/地区限制/安全/版权拒答（换号仍会拒绝，直接终止不换号）。
+    _TERMINAL_REFUSAL_RE = re.compile(
+        r"(?:国家|地区|country|region)[^。！？!?\n]{0,40}(?:不支持|不可用|无法|not available|unavailable|not supported)|"
+        r"违反[^。！？!?\n]{0,20}(?:政策|规定|准则|条款|安全)|"
+        r"违规|敏感内容|不当内容|版权|copyright|content policy|usage policy|safety guidelines|"
+        r"policy violation|violates?\s+(?:our\s+)?(?:content\s+|usage\s+)?polic|"
+        r"(?:我|无法|不能)(?:无法|不能)?(?:按|满足|处理|生成)[^。！？!?\n]{0,24}(?:此|该|这个|这类|违法|暴力|色情|敏感|请求|要求|内容)|"
+        r"(?:I\s+)?(?:cannot|can['’]t|unable to|won['’]t|refuse to)\s+(?:fulfill|comply|generate|create)\b[^.\n]{0,60}"
+        r"(?:policy|safety|harmful|inappropriate|nsfw|violent|illegal|copyright|request|content)",
+        re.I)
+
+    @classmethod
+    def _is_terminal_refusal(cls, text: str) -> bool:
+        """区分明确的政策/地区拒答与账号侧普通文本跑偏（如工作区历史记忆回复）。"""
+        clean = cls._clean_model_text(text, limit=2000)
+        if not clean:
+            return True
+        if cls._media_refusal_text(clean, "video") or cls._media_refusal_text(clean, "image"):
+            return True
+        return bool(cls._TERMINAL_REFUSAL_RE.search(clean))
 
     @classmethod
     def _media_refusal_text(cls, text: str, expect: str) -> str:

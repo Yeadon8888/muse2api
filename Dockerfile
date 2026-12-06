@@ -17,6 +17,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     fonts-wqy-zenhei \
     fonts-freefont-ttf \
     procps \
+    tini \
     curl \
     git \
     ca-certificates \
@@ -27,7 +28,7 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 # 复制代码与必要目录
-COPY admin.html app.py cdp.py config.py engine.py store.py proxy.py media_janitor.py media_offload.py version.json ./
+COPY admin.html app.py cdp.py config.py engine.py store.py proxy.py generation_timing.py media_janitor.py media_offload.py version.json ./
 COPY deploy/ ./deploy/
 COPY extension/ ./extension/
 COPY tools/ ./tools/
@@ -38,4 +39,5 @@ RUN mkdir -p /app/data/media /app/data/downloads /root/muse2api-profiles
 
 EXPOSE 18610
 
+ENTRYPOINT ["/usr/bin/tini", "--"]
 CMD ["python", "-m", "uvicorn", "app:app", "--host", "0.0.0.0", "--port", "18610"]
